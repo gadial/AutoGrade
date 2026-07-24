@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>PDF Collector tests</title>
+</head>
+<body>
+    <button id="selectDirBtn"></button>
+    <input id="directoryInput" type="file" webkitdirectory multiple>
+    <button id="downloadZipBtn"></button>
+    <button id="downloadMappingBtn"></button>
+    <div id="selectedDir"></div>
+    <div id="statusSection" class="hidden"></div>
+    <div id="statusMessage"></div>
+    <div id="progressBar" class="hidden"></div>
+    <div id="progressFill"></div>
+    <div id="resultsSection" class="hidden"></div>
+    <div id="zipInfo"></div>
+    <div id="mappingInfo"></div>
+    <div id="errorSection" class="hidden"></div>
+    <div id="errorMessage"></div>
+    <pre id="testResult">RUNNING</pre>
+
+    <script>
+        class TestZip {
+            constructor() {
+                this.files = new Map();
+            }
+
+            file(name, contents) {
+                this.files.set(name, contents);
+            }
+
+            async generateAsync() {
+                return new Blob(['test zip']);
+            }
+        }
+
+        window.JSZip = TestZip;
+    </script>
+    <script src="../app.js"></script>
+    <script>
+        function fileHandle(name, contents = '%PDF-1.7 test fixture') {
+            return {
+                kind: 'file',
+                name,
+                async getFile() {
+                    return new File([contents], name, { type: 'application/pdf' });
+                }
+            };
+        }
+
+        function directoryHandle(name, entries) {
+            return {
+                kind: 'directory',
+                name,
+                async *values() {
+                    yield* entries;
+                }
+            };
+        }
+
+        function selectedFile(name, relativePath, contents = '%PDF-1.7 test fixture') {
+            const file = new File([contents], name, { type: 'application/pdf' });
+            Object.defineProperty(file, 'webkitRelativePath', {
+                value: relativePath
+            });
+            return file;
+        }
+
+        function assert(condition, message) {
+            if (!condition) {
+                throw new Error(message);
+            }
+        }
+
+        async function runTests() {
+            const bidiName = '\u200e\u2068שאלה 1\u2069.pdf';
+
+            assert(isPDFFileName(bidiName), 'Bidi-formatted PDF name was rejected');
+            assert(isPDFFileName('\u2068question.pdf\u2069'),
+                'PDF with trailing PDI was rejected');
+            assert(!isPDFFileName('question.pdf.txt'),
+                'Non-PDF extension was accepted');
+            assert(await hasPDFSignature(fileHandle('no-extension')),
+                'PDF content signature was rejected');
+
+            await processFileList([
+                selectedFile(
+                    bidiName,
+                    `main_dir/mr_A_695753_assignsubmission_file/${bidiName}`
+                ),
+                selectedFile(
+                    'question1.pdf',
+                    'main_dir/mr_B_695754_assignsubmission_file/question1.pdf'
+                )
+            ]);
+
+            assert(Object.keys(pdfMapping.forward).length === 2,
+                `File-list path: expected 2 mappings, got ${
+                    Object.keys(pdfMapping.forward).length
+                }`);
+            assert(pdfMapping.forward['1'] ===
+                'mr_A_695753_assignsubmission_file',
+                'File-list path: mr_A was not collected');
+
+            resetUI();
+            const mainDir = directoryHandle('main_dir', [
+                directoryHandle('mr_A_695753_assignsubmission_file', [
+                    fileHandle(bidiName)
+                ]),
+                directoryHandle('mr_B_695754_assignsubmission_file', [
+                    fileHandle('question1.pdf')
+                ])
+            ]);
+
+            await processDirectory(mainDir);
+
+            assert(Object.keys(pdfMapping.forward).length === 2,
+                `Expected 2 mappings, got ${Object.keys(pdfMapping.forward).length}`);
+            assert(pdfMapping.forward['1'] ===
+                'mr_A_695753_assignsubmission_file', 'mr_A was not collected');
+            assert(pdfMapping.forward['2'] ===
+                'mr_B_695754_assignsubmission_file', 'mr_B was not collected');
+            assert(zipInfo.textContent === '2 PDF files',
+                `Unexpected result: ${zipInfo.textContent}`);
+        }
+
+        runTests().then(() => {
+            document.title = 'PASS';
+            document.getElementById('testResult').textContent =
+                'PASS: all PDF Collector tests passed';
+        }).catch(error => {
+            document.title = 'FAIL';
+            document.getElementById('testResult').textContent =
+                `FAIL: ${error.stack || error.message}`;
+        });
+    </script>
+</body>
+</html>

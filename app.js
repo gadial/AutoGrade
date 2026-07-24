@@ -5,6 +5,7 @@ let pdfMapping = {}; // Stores the mapping between original names and sequential
 
 // DOM Elements
 const selectDirBtn = document.getElementById('selectDirBtn');
+const directoryInput = document.getElementById('directoryInput');
 const selectedDirEl = document.getElementById('selectedDir');
 const statusSection = document.getElementById('statusSection');
 const statusMessage = document.getElementById('statusMessage');
@@ -20,39 +21,118 @@ const errorMessage = document.getElementById('errorMessage');
 
 // Event Listeners
 selectDirBtn.addEventListener('click', handleDirectorySelect);
+directoryInput.addEventListener('change', handleDirectoryInputChange);
 downloadZipBtn.addEventListener('click', downloadZip);
 downloadMappingBtn.addEventListener('click', downloadMapping);
 
 /**
  * Handle directory selection
  */
-async function handleDirectorySelect() {
+function handleDirectorySelect() {
+    // Chromium filters some names from FileSystemDirectoryHandle iteration.
+    // The directory input returns the selected files through the File API.
+    directoryInput.value = '';
+    directoryInput.click();
+}
+
+async function handleDirectoryInputChange(event) {
     try {
-        // Check if File System Access API is supported
-        if (!('showDirectoryPicker' in window)) {
-            throw new Error('Your browser does not support the File System Access API. Please use Chrome or Edge.');
+        resetUI();
+        statusSection.classList.remove('hidden');
+
+        const files = Array.from(event.target.files || []);
+        if (files.length === 0) {
+            throw new Error('No files found in the selected directory');
         }
 
-        // Reset previous results
-        resetUI();
-        
-        // Show status section
-        statusSection.classList.remove('hidden');
-        updateStatus('Opening directory picker...', 0);
+        const rootName = getRelativePathParts(files[0])[0] || 'directory';
+        updateStatus(`Selected: ${rootName}`, 10);
+        selectedDirEl.textContent = `Selected: ${rootName}`;
 
-        // Open directory picker
-        const dirHandle = await window.showDirectoryPicker();
-        
-        updateStatus(`Selected: ${dirHandle.name}`, 10);
-        selectedDirEl.textContent = `Selected: ${dirHandle.name}`;
-
-        // Process the directory
-        await processDirectory(dirHandle);
-
+        await processFileList(files);
     } catch (error) {
         console.error('Error:', error);
         showError(error.message || 'An error occurred while selecting the directory');
     }
+}
+
+async function processFileList(files) {
+    updateStatus('Scanning subdirectories...', 20);
+
+    const filesBySubdirectory = new Map();
+    for (const file of files) {
+        const pathParts = getRelativePathParts(file);
+        if (pathParts.length < 3) {
+            continue;
+        }
+
+        const subdirectoryName = pathParts[1];
+        if (!filesBySubdirectory.has(subdirectoryName)) {
+            filesBySubdirectory.set(subdirectoryName, []);
+        }
+        filesBySubdirectory.get(subdirectoryName).push(file);
+    }
+
+    const subdirectoryNames = Array.from(filesBySubdirectory.keys())
+        .sort((a, b) => a.localeCompare(b));
+
+    if (subdirectoryNames.length === 0) {
+        throw new Error('No subdirectories found in the selected directory');
+    }
+
+    updateStatus(`Found ${subdirectoryNames.length} subdirectories`, 30);
+    updateStatus('Collecting PDF files...', 40);
+
+    const pdfFiles = [];
+    pdfMapping = { forward: {}, reverse: {} };
+
+    for (let i = 0; i < subdirectoryNames.length; i++) {
+        const subdirectoryName = subdirectoryNames[i];
+        const progress = 40 + (i / subdirectoryNames.length) * 40;
+        updateStatus(`Scanning: ${subdirectoryName}`, progress);
+
+        const pdf = await findPDFInFiles(filesBySubdirectory.get(subdirectoryName));
+        if (!pdf) {
+            continue;
+        }
+
+        pdfFiles.push({
+            originalDir: subdirectoryName,
+            file: pdf,
+            sequentialName: `${pdfFiles.length + 1}.pdf`
+        });
+
+        const seqNum = pdfFiles.length.toString();
+        pdfMapping.forward[seqNum] = subdirectoryName;
+        pdfMapping.reverse[subdirectoryName] = seqNum;
+    }
+
+    if (pdfFiles.length === 0) {
+        throw new Error('No PDF files found in any subdirectory');
+    }
+
+    updateStatus(`Found ${pdfFiles.length} PDF files`, 85);
+    updateStatus('Generating ZIP file...', 90);
+    generatedZip = await generateZipFile(pdfFiles);
+    updateStatus('Generating mapping file...', 95);
+    generatedMapping = generateMappingFile();
+    updateStatus('Complete!', 100);
+    showResults(pdfFiles.length);
+}
+
+function getRelativePathParts(file) {
+    return (file.webkitRelativePath || file.name)
+        .split('/')
+        .filter(Boolean);
+}
+
+async function findPDFInFiles(files) {
+    for (const file of files) {
+        if (isPDFFileName(file.name) || await blobHasPDFSignature(file)) {
+            return file;
+        }
+    }
+    return null;
 }
 
 /**
@@ -134,11 +214,57 @@ async function processDirectory(dirHandle) {
  */
 async function findPDFInDirectory(dirHandle) {
     for await (const entry of dirHandle.values()) {
-        if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.pdf')) {
+        if (entry.kind !== 'file') {
+            continue;
+        }
+
+        if (isPDFFileName(entry.name) || await hasPDFSignature(entry)) {
             return entry;
         }
     }
     return null;
+}
+
+/**
+ * Check a filename for a PDF extension while ignoring invisible Unicode
+ * bidirectional formatting characters. File explorers may add or preserve these
+ * characters around right-to-left names (for example FSI/PDI), including after
+ * the visible extension.
+ */
+function isPDFFileName(fileName) {
+    const bidiFormattingCharacters =
+        /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
+    const comparableName = fileName
+        .normalize('NFKC')
+        .replace(bidiFormattingCharacters, '');
+
+    return comparableName.toLowerCase().endsWith('.pdf');
+}
+
+/**
+ * Detect a PDF by its file header as a fallback for filenames whose extension
+ * contains unexpected or browser-specific Unicode characters.
+ */
+async function hasPDFSignature(fileHandle) {
+    try {
+        const file = await fileHandle.getFile();
+        return await blobHasPDFSignature(file);
+    } catch (error) {
+        console.warn(`Could not inspect file "${fileHandle.name}":`, error);
+        return false;
+    }
+}
+
+async function blobHasPDFSignature(file) {
+    try {
+        const header = new Uint8Array(await file.slice(0, 5).arrayBuffer());
+        const pdfSignature = [0x25, 0x50, 0x44, 0x46, 0x2D]; // %PDF-
+
+        return pdfSignature.every((byte, index) => header[index] === byte);
+    } catch (error) {
+        console.warn(`Could not inspect file "${file.name}":`, error);
+        return false;
+    }
 }
 
 /**
@@ -148,7 +274,7 @@ async function generateZipFile(pdfFiles) {
     const zip = new JSZip();
     
     for (const pdf of pdfFiles) {
-        const file = await pdf.fileHandle.getFile();
+        const file = pdf.file || await pdf.fileHandle.getFile();
         const arrayBuffer = await file.arrayBuffer();
         zip.file(pdf.sequentialName, arrayBuffer);
     }

@@ -70,7 +70,7 @@ The mapping file (`mapping.json`) contains:
 
 ## How It Works
 
-1. **Directory Selection**: Uses the File System Access API (`showDirectoryPicker()`) to let users select a directory
+1. **Directory Selection**: Uses a directory file input so Chromium does not filter files with unusual path characters
 2. **Subdirectory Scanning**: Recursively scans the selected directory for subdirectories
 3. **PDF Collection**: Finds PDF files in each subdirectory (alphabetically sorted)
 4. **Sequential Renaming**: Assigns sequential numbers (1, 2, 3, etc.) to each PDF based on subdirectory order
@@ -93,6 +93,17 @@ Not supported in:
 ## Privacy
 
 This application works entirely client-side. No files are uploaded to any server. All processing happens in your browser.
+
+## Tests
+
+Run the automated browser tests from PowerShell:
+
+```powershell
+.\tests\run-tests.ps1
+```
+
+The tests exercise the complete directory-processing flow, including a PDF
+named `‎⁨שאלה 1⁩.pdf` with the exact LRM, FSI, and PDI Unicode characters.
 
 ## License
 
